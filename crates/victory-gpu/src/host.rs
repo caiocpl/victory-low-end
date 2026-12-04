@@ -4934,6 +4934,25 @@ fn declare_once() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
 }
 
+/// Of declared writes that have run on the card: those into title memory
+/// in place whose writes are told (`crate::inplace::tells`), each byte
+/// once, noted written ([`crate::shadow::in_place_written`]).
+fn in_place_landed<'a>(back: impl Iterator<Item = &'a Declared>) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (shadow, declared) in back {
+        if shadow.in_place_tells() {
+            ranges.extend(declared.iter().copied());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, ranges);
+    let spans: Vec<(usize, usize)> = joined.into_iter().map(|(from, to)| (from, to - from)).collect();
+    crate::shadow::in_place_written(&spans);
+}
+
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
@@ -5020,12 +5039,15 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
+    // Title memory in place: nothing to compare, its pages are noted
+    // written (the submissions have run).
+    in_place_landed(back.iter());
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -6558,8 +6580,11 @@ impl Host {
                     .collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
+                // Title memory in place: nothing to compare, its pages are
+                // noted written (the card has run the flights).
+                in_place_landed(flights.iter().flat_map(|f| f.back.iter()));
                 for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
+                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded() && !shadow.in_place()) {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                             Some((_, all)) => all.extend_from_slice(ranges),
                             None => back.push((shadow.clone(), ranges.clone())),
@@ -13124,6 +13149,50 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// What the card wrote into title memory in place (no dirty bit, no
+    /// guard fault) is taken again by another copy of the same bytes once
+    /// it is noted at landing (`crate::shadow::in_place_written`).
+    #[test]
+    fn shader_writes_in_place_reach_the_other_copies_once_noted() {
+        let region = title(4 * PAGE, false);
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 4 * PAGE) };
+        let data = memory(4 * PAGE);
+        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, false);
+        let refresh = || {
+            crate::watch::ask_once(&[(region, region + 4 * PAGE), (region + 3 * PAGE, region + 4 * PAGE)]);
+            let known = copy.nothing_new(region, 4 * PAGE);
+            let copied = copy.update(region, 4 * PAGE);
+            crate::watch::ask_once_end();
+            (known, copied)
+        };
+        assert_eq!(refresh().1, 4 * PAGE, "never taken");
+        // (Again if a submission of another test ended the asking.)
+        let mut quiet = (false, usize::MAX);
+        for _ in 0..100 {
+            quiet = refresh();
+            if quiet.0 {
+                break;
+            }
+        }
+        assert_eq!(quiet, (true, 0), "taken, and nothing written since");
+        // The card's write: bytes in title memory with nothing to tell of it
+        // but the note (the kernel's bit is cleared behind the journal's
+        // back, as a write of the card's never sets it).
+        // SAFETY: the test's own memory, write-watched.
+        unsafe {
+            std::ptr::write_bytes((region + PAGE + 64) as *mut u8, 9, 32);
+            windows_sys::Win32::System::Memory::ResetWriteWatch(region as *const _, 4 * PAGE);
+        }
+        assert_eq!(refresh().1, 0, "not seen without the note");
+        crate::shadow::in_place_written(&[(region + PAGE + 64, 32)]);
+        let (known, copied) = refresh();
+        assert!(!known, "noted written");
+        assert!(copied > 0, "taken again");
+        // SAFETY: inside the copy's memory.
+        assert_eq!(unsafe { *data.add(PAGE + 64) }, 9, "the card's bytes are in the copy");
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go
