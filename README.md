@@ -2,6 +2,8 @@
 
 **English** | [Português](README.pt-BR.md)
 
+> **16/12/2026:** new results with the gellhorn port on the same PC: about 18 rendered fps, 50 to 60 on screen with frame generation 3x. Code and numbers in the [`gellhorn-rx7600` branch](https://github.com/caiocpl/victory-low-end/tree/gellhorn-rx7600) ([RESULTS.md](https://github.com/caiocpl/victory-low-end/blob/gellhorn-rx7600/RESULTS.md)).
+
 This fork is about **weak PCs**: an old four-core CPU, an 8 GB card and Windows 10. It builds on
 VI-BR-PORT and the projects credited below. There the card was often the limit; on a 4C/8T CPU the
 **processor** is, so most of the work here takes time off the CPU's threads.
