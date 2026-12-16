@@ -1,4 +1,4 @@
-# gellhorn on a weak PC: i7-4790, RX 7600 8 GB, Windows 10
+# victory-low-end v2: i7-4790 + RX 7600 8 GB, Windows 10
 
 **English** below, **Português** depois.
 
@@ -32,6 +32,6 @@ ajustes e outro trajeto: a comparação é aproximada.
 No game files, and no replacement shaders (`shaders/replace/` of the upstream port is left out).
 Nenhum arquivo do jogo e nenhum shader substituto. Not affiliated with the game's developer or publisher.
 
-## Credits
+## Credits (the code underneath)
 
 Based on larp-amd (itself from the VIctory projects) with patches from port-gellhorn and others. GPL-3.0, see LICENSE.
