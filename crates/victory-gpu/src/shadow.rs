@@ -112,6 +112,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// In place, and what shaders write in it is declared as for a copy
+    /// (`crate::inplace::tells`): flights hold readers of it off until they
+    /// have run, and its pages are noted written when they land
+    /// ([`in_place_written`]). Not for renderer port 1's region, which
+    /// tells nothing by design (`crate::port`).
+    place_tells: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1942,6 +1948,23 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// ranges compared in windows and in buffers' copies.
 static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Title memory in place that shaders wrote (`crate::inplace`, told
+/// writes): `[at, at + len)` of each was noted written once the card had
+/// run them, so that other copies of it and textures in it take it again.
+pub(crate) fn in_place_written(spans: &[(usize, usize)]) {
+    let spans: Vec<(usize, usize)> = spans.iter().copied().filter(|s| s.1 > 0).collect();
+    if spans.is_empty() {
+        return;
+    }
+    let pages: Vec<usize> = {
+        let mut pages: Vec<usize> = spans.iter().flat_map(|&(at, len)| at / 4096..(at + len).div_ceil(4096)).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    };
+    crate::watch::landed_beside(&pages, &spans);
+}
+
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
@@ -3135,7 +3158,7 @@ impl Shadow {
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
-    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool, tells: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -3145,7 +3168,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.place_tells = tells;
         shadow
+    }
+
+    /// Whether it is title memory in place whose shader writes are declared
+    /// (its `place_tells`).
+    pub(crate) fn in_place_tells(&self) -> bool {
+        self.place.is_some() && self.place_tells
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -3198,6 +3228,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            place_tells: false,
         }
     }
 
@@ -3220,10 +3251,14 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        // shortcut (renderer port 1, and `VICTORY_INPLACE_TELL=0`): another
+        // host copy of the same bytes (a title buffer inside this one with a
+        // copy of its own, a texture in it) is not told: the card's writes
+        // are not seen by write watching.
+        // With `crate::inplace::tells` the range is declared all the same:
+        // flights hold readers of it off, and it is noted written at landing
+        // ([`in_place_written`]); nothing is snapshotted or compared.
+        if self.place.is_some() && !self.place_tells {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5492,11 +5527,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, crate::inplace::tells())));
             return entry.shadow.clone();
         }
         if unlocked {
@@ -5851,8 +5886,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+    let placed = match crate::port::place_for(start, len, true) {
+        Some(placed) => Some((placed, false)),
+        None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
+    };
+    if let Some((placed, tells)) = placed {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, tells));
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);

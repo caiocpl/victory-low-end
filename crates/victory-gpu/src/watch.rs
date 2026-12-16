@@ -3576,6 +3576,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // Title memory in place there (`crate::inplace`): let go first, so the
+    // heap on its pages does not refuse the call. (Asked of Windows only
+    // with something in place.)
+    crate::inplace::title_memory_released(at, || if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) });
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

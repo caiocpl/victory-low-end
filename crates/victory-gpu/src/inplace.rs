@@ -73,11 +73,22 @@ pub(crate) fn probe_level() -> u8 {
 /// reserved, which the host refuses, and what a view shows changes when
 /// the title maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// What shaders write in memory in place is declared as for a copy
+/// ([`tells`], on with either level): with submissions sent ahead
+/// (`VICTORY_LATE_WAIT`, the relay) the flights then hold off whatever
+/// reads that title memory on the CPU until they have run, as they do for
+/// copies, and once they have run the pages are noted written
+/// (`crate::shadow::in_place_written`), so that other copies of the same
+/// bytes (overlapping windows, a texture in them) take them again: the
+/// card's writes are not seen by write watching. Nothing is snapshotted,
+/// compared or copied back. `VICTORY_INPLACE_TELL=0` tells nothing, as
+/// before (then do not combine 2 with late wait: the flights' rules know
+/// shader writes only by the ranges declared).
+///
+/// What the card reads in place is what the title's CPU has there when the
+/// card runs, not when the list was submitted: as on the console, and as
+/// late wait assumes already. The title's own fences, set only once the
+/// card has run the work, keep its ring of per-frame data apart.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -87,6 +98,30 @@ pub(crate) fn probe_level() -> u8 {
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Whether shader writes into title memory in place are declared (see
+/// [`level`]; `VICTORY_INPLACE_TELL=0`: not).
+pub(crate) fn tells() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_TELL").is_none_or(|v| v != "0"))
+}
+
+/// The title releases or decommits title memory from `at` to what `end`
+/// says (asked only if something is in place): what is in place there is
+/// let go first, with [`level`] on. (A heap a list still holds keeps its
+/// pages until the list is done: the title's call fails meanwhile, error
+/// 87.)
+pub(crate) fn title_memory_released(at: usize, end: impl FnOnce() -> usize) {
+    if level() == 0 || STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let end = end();
+    if end <= at {
+        return;
+    }
+    let gone = crate::shadow::in_place_let_go(at as u64, (end - at) as u64);
+    STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
 /// The most title memory in place at once, in bytes
